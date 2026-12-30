@@ -232,7 +232,7 @@ class ReconcileHtaccessTest extends WP_UnitTestCase {
 	/**
 	 * When PCRE gives up on a pattern, .htaccess is left as it is.
 	 *
-	 * @param int $limit Value for pcre.backtrack_limit; which pattern fails first depends on it.
+	 * @param int $limit Value for pcre.backtrack_limit.
 	 *
 	 * @dataProvider backtrack_limits
 	 */
@@ -303,7 +303,7 @@ class ReconcileHtaccessTest extends WP_UnitTestCase {
 	 * In a section shared with other rules, only the old EPC rules are taken out.
 	 */
 	public function test_keeps_other_rules_in_shared_sections() {
-		$cors    = "<IfModule mod_headers.c>\nHeader set Access-Control-Allow-Origin \"*\"\n</IfModule>\n";
+		$cors    = "<IfModule mod_headers.c>\nHeader set Access-Control-Allow-Origin \"*\"\nHeader set X-nginx-cache-status \"on\"\n</IfModule>\n";
 		$custom  = "<IfModule mod_rewrite.c>\nRewriteEngine On\nRewriteCond %{REQUEST_FILENAME} !-f\nRewriteRule ^promo$ /sale [R=302,L]\n</IfModule>\n";
 		$skip404 = "\tRewriteCond %{REQUEST_FILENAME} !-f\n\tRewriteCond %{REQUEST_FILENAME} !-d\n\tRewriteCond %{REQUEST_URI} !(robots\\.txt|[a-z0-9_\\-]*sitemap[a-z0-9_\\.\\-]*\\.(xml|xsl|html)(\\.gz)?)\n\tRewriteCond %{REQUEST_URI} \\.(css|htc|less|js|zip)$ [NC]\n\tRewriteRule .* - [L]\n";
 		$old     = "<IfModule mod_rewrite.c>\n\tRewriteEngine On\n" . $skip404 . "</IfModule>\n"
@@ -320,7 +320,8 @@ class ReconcileHtaccessTest extends WP_UnitTestCase {
 	 */
 	public function test_never_removes_native_rules() {
 		$wp_block = str_replace( "RewriteBase /\n", "RewriteBase /\nRewriteRule ^wp-content/endurance-page-cache/ - [L]\n", self::WP_BLOCK );
-		file_put_contents( $this->path, $wp_block );
+		$epc      = "<IfModule mod_headers.c>\n\tHeader set X-Endurance-Cache-Level \"2\"\n</IfModule>\n";
+		file_put_contents( $this->path, str_replace( "# BEGIN WordPress\n", "# BEGIN WordPress\n" . $epc, $wp_block ) );
 		$this->reconcile_writes();
 		$this->assertStringEndsWith( "# END NFD EPC\n" . $wp_block, file_get_contents( $this->path ) );
 	}

@@ -1947,7 +1947,7 @@ HTACCESS;
 			$wp_body = preg_replace_callback(
 				'/\s*<IfModule\s+mod_headers\.c>([\s\S]*?)<\/IfModule>\s*/i',
 				function ( $mm ) {
-					$inner = preg_replace( '/^\h*Header\s+set\s+(?:X-Endurance-Cache-Level|X-nginx-cache)\b.*\R?/im', '', $mm[1] );
+					$inner = preg_replace( '/^\h*Header\s+set\s+(?:X-Endurance-Cache-Level|X-nginx-cache)\h.*\R?/im', '', $mm[1] );
 					if ( null === $inner || $inner === $mm[1] ) {
 						return $mm[0];
 					}
