@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Endurance Page Cache
  * Description: This cache plugin is primarily for cache purging of the additional layers of cache that may be available on your hosting account.
- * Version: 2.3.0
+ * Version: 2.3.1
  * Author: Mike Hansen
  * Author URI: https://www.mikehansen.me/
  * License: GPLv2 or later
@@ -27,7 +27,7 @@ if ( ! defined( 'WPINC' ) ) {
 	die;
 }
 
-define( 'EPC_VERSION', '2.3.0' );
+define( 'EPC_VERSION', '2.3.1' );
 
 if ( ! class_exists( 'Endurance_Page_Cache' ) ) {
 	// Marker for all EPC-managed rules
@@ -1729,6 +1729,58 @@ HTACCESS;
 			return trailingslashit( ABSPATH ) . '.htaccess'; }
 
 		/**
+		 * Read, change and save .htaccess under one lock, writing only when it changes.
+		 *
+		 * Locks and overwrites .htaccess itself, like insert_with_markers() in core, so the
+		 * two exclude each other. Replacing the file by rename() would leave a waiting core
+		 * writer holding the old file, and its update would be lost.
+		 *
+		 * If the file is busy, nothing is written; the next reconcile tries again.
+		 *
+		 * @param callable $edit Gets the current contents, returns the new contents.
+		 * @return bool True if .htaccess was modified.
+		 */
+		private function nfd_edit_htaccess( $edit ) {
+			$path = $this->nfd_htaccess_path();
+			if ( ! is_writable( $path ) ) {
+				return false;
+			}
+
+			$fp = fopen( $path, 'r+' );
+			if ( ! $fp ) {
+				return false;
+			}
+
+			if ( ! flock( $fp, LOCK_EX | LOCK_NB ) ) {
+				fclose( $fp );
+				return false;
+			}
+
+			$written  = false;
+			$contents = stream_get_contents( $fp );
+			$new      = is_string( $contents ) ? $edit( $contents ) : null;
+
+			// preg_replace() returns null on failure; never save that.
+			if ( is_string( $new ) && $new !== $contents ) {
+				rewind( $fp );
+				$written = strlen( $new ) === fwrite( $fp, $new );
+
+				// A short write (full disk or quota) would leave a cut-off file: put the old rules back.
+				if ( ! $written ) {
+					rewind( $fp );
+					fwrite( $fp, $contents );
+				}
+
+				ftruncate( $fp, strlen( $written ? $new : $contents ) );
+				fflush( $fp );
+			}
+
+			flock( $fp, LOCK_UN );
+			fclose( $fp );
+			return $written;
+		}
+
+		/**
 		 * Check if we are in a context safe to modify .htaccess
 		 * (admin, ajax, cron, WP-CLI, REST API).
 		 */
@@ -1764,7 +1816,18 @@ HTACCESS;
 			$exp = $this->htaccess_contents_expirations( '' );  // browser expirations (if enabled)
 			$txt = trim( $rw . "\n" . $exp );
 			$txt = preg_replace( "/\n{3,}/", "\n\n", $txt );
-			return $txt ? explode( "\n", $txt ) : array();
+			if ( ! $txt ) {
+				return array();
+			}
+
+			// Per-directory .htaccess patterns never start with a slash. Do this here, not
+			// when writing, so the block on disk compares equal to the block we expect.
+			return array_map(
+				function ( $line ) {
+					return rtrim( preg_replace( '/^(\s*RewriteRule\s+\^)\//', '$1', $line ) );
+				},
+				explode( "\n", $txt )
+			);
 		}
 
 		/**
@@ -1773,18 +1836,14 @@ HTACCESS;
 		 * @return boolean True if .htaccess was modified, false if no change made
 		 */
 		private function nfd_remove_block() {
-			$path = $this->nfd_htaccess_path();
-			if ( ! file_exists( $path ) || ! is_writable( $path ) ) { return false; }
+			$pattern = '/^\h*# BEGIN ' . preg_quote( NFD_EPC_MARKER, '/' ) . '\R.*?\R# END ' . preg_quote( NFD_EPC_MARKER, '/' ) . '\R?/ms';
 
-			$contents = file_get_contents( $path );
-			$pattern  = '/^\h*# BEGIN ' . preg_quote( NFD_EPC_MARKER, '/' ) . '\R.*?\R# END ' . preg_quote( NFD_EPC_MARKER, '/' ) . '\R?/ms';
-			$new      = preg_replace( $pattern, '', $contents ); // remove ALL occurrences
-
-			if ( $new !== $contents ) {
-				file_put_contents( $path, ltrim( $new, "\r\n" ) );
-				return true;
-			}
-			return false;
+			return $this->nfd_edit_htaccess(
+				function ( $contents ) use ( $pattern ) {
+					$new = preg_replace( $pattern, '', $contents ); // remove ALL occurrences
+					return ( null === $new || $new === $contents ) ? $contents : ltrim( $new, "\r\n" );
+				}
+			);
 		}
 
 		/**
@@ -1796,55 +1855,31 @@ HTACCESS;
 			$path = $this->nfd_htaccess_path();
 
 			if ( ! file_exists( $path ) ) { @touch( $path ); }
-			if ( ! is_writable( $path ) ) { return false; }
-			if ( ! function_exists( 'insert_with_markers' ) ) {
-				require_once ABSPATH . 'wp-admin/includes/misc.php';
-			}
-
 			$lines = $this->nfd_epc_lines();
 
 			// If nothing to write, ensure our block is removed
 			if ( empty( $lines ) ) { return $this->nfd_remove_block(); }
 
-			$contents = file_get_contents( $path );
-
-			// Purge ALL existing NFD blocks
-			$pattern  = '/^\h*# BEGIN ' . preg_quote( NFD_EPC_MARKER, '/' ) . '\R.*?\R# END ' . preg_quote( NFD_EPC_MARKER, '/' ) . '\R?/ms';
-			$contents = preg_replace( $pattern, '', $contents );
-
-			// Normalize RewriteRule leading slash for per-dir .htaccess
-			$lines = array_map(
-				function ( $l ) {
-					$l = preg_replace( '/^(\s*RewriteRule\s+\^)\//', '$1', $l );
-					return rtrim( $l );
-				},
-				$lines
-			);
-
 			$block = '# BEGIN ' . NFD_EPC_MARKER . "\n" . implode( "\n", $lines ) . "\n# END " . NFD_EPC_MARKER . "\n";
 
-			$wp_beg = '# BEGIN WordPress';
+			return $this->nfd_edit_htaccess(
+				function ( $contents ) use ( $block ) {
+					// Purge ALL existing NFD blocks
+					$pattern  = '/^\h*# BEGIN ' . preg_quote( NFD_EPC_MARKER, '/' ) . '\R.*?\R# END ' . preg_quote( NFD_EPC_MARKER, '/' ) . '\R?/ms';
+					$contents = preg_replace( $pattern, '', $contents );
+					if ( null === $contents ) {
+						return null;
+					}
 
-			if ( strpos( $contents, $wp_beg ) !== false ) {
-				$parts  = explode( $wp_beg, $contents, 2 );
-				$before = rtrim( $parts[0] );
-				$after  = $wp_beg . $parts[1];
+					$wp_beg = '# BEGIN WordPress';
+					$parts  = explode( $wp_beg, $contents, 2 );
+					$before = rtrim( $parts[0] );
+					$after  = isset( $parts[1] ) ? $wp_beg . $parts[1] : '';
 
-				// Use no leading separator if file begins with WP block
-				$sep_before = ( '' === $before ) ? '' : "\n\n";
-
-				// Ensure a single newline between our block and WP block
-				$new = $before . $sep_before . $block . $after;
-
-				file_put_contents( $path, $new );
-				return true;
-			}
-
-			// No WP block: append with at most one blank line before our block
-			$trimmed    = rtrim( $contents );
-			$sep_before = ( '' === $trimmed ) ? '' : "\n\n";
-			file_put_contents( $path, $trimmed . $sep_before . $block );
-			return true;
+					// Our block goes right before the WordPress block, or last if there is none.
+					return $before . ( '' === $before ? '' : "\n\n" ) . $block . $after;
+				}
+			);
 		}
 
 		/**
@@ -1857,16 +1892,19 @@ HTACCESS;
 		 * @return bool True if the file was modified, false otherwise.
 		 */
 		private function nfd_scrub_inside_wp_block() {
-			$path = $this->nfd_htaccess_path();
-			if ( ! file_exists( $path ) || ! is_writable( $path ) ) {
-				return false;
-			}
+			return $this->nfd_edit_htaccess( array( $this, 'nfd_scrubbed_contents' ) );
+		}
 
-			$contents = file_get_contents( $path );
-
+		/**
+		 * Contents of .htaccess with stray EPC rules taken out of the WordPress block.
+		 *
+		 * @param string $contents Current contents.
+		 * @return string|null New contents, or null to leave the file as it is.
+		 */
+		private function nfd_scrubbed_contents( $contents ) {
 			// Find the WordPress block.
 			if ( ! preg_match( '/(# BEGIN WordPress\b)([\s\S]*?)(# END WordPress\b)/', $contents, $m ) ) {
-				return false;
+				return null;
 			}
 
 			list( $full, $wp_begin, $wp_body, $wp_end ) = $m;
@@ -1951,22 +1989,19 @@ HTACCESS;
 			// SAFETY: if we had the native WP rule before, we must still have it after. If not, abort.
 			$still_has_native_wp_rule = (bool) preg_match( '/RewriteRule\s+\^index\.php\$\s+-\s+\[L\]/i', $wp_body );
 			if ( $had_native_wp_rule && ! $still_has_native_wp_rule ) {
-				return false;
+				return null;
 			}
 
 			if ( $wp_body === $orig_body ) {
-				return false;
+				return null;
 			}
 
 			// Write the updated WP block back.
-			$new = preg_replace(
+			return preg_replace(
 				'/# BEGIN WordPress\b[\s\S]*?# END WordPress\b/',
 				$wp_begin . $wp_body . $wp_end,
 				$contents
 			);
-
-			file_put_contents( $path, $new );
-			return true;
 		}
 
 		/**
