@@ -1761,19 +1761,19 @@ HTACCESS;
 			$contents = stream_get_contents( $fp );
 			$new      = is_string( $contents ) ? $edit( $contents ) : null;
 
-			// preg_replace() returns null on failure; never save that.
+			// Null means a pattern failed or there is nothing to change; never save that.
 			if ( is_string( $new ) && $new !== $contents ) {
 				rewind( $fp );
-				$written = strlen( $new ) === fwrite( $fp, $new );
+				$written = strlen( $new ) === fwrite( $fp, $new ) && ftruncate( $fp, strlen( $new ) ) && fflush( $fp );
 
-				// A short write (full disk or quota) would leave a cut-off file: put the old rules back.
+				// A short write (full disk or quota) would leave a cut-off file, and a failed truncate
+				// the end of the old rules: put the old contents back.
 				if ( ! $written ) {
 					rewind( $fp );
 					fwrite( $fp, $contents );
+					ftruncate( $fp, strlen( $contents ) );
+					fflush( $fp );
 				}
-
-				ftruncate( $fp, strlen( $written ? $new : $contents ) );
-				fflush( $fp );
 			}
 
 			flock( $fp, LOCK_UN );
@@ -1808,41 +1808,37 @@ HTACCESS;
 		}
 
 		/**
-		 * Reconcile .htaccess contents with current settings.
+		 * The lines the EPC block should have with the current settings.
 		 *
-		 * @return array of actions taken
+		 * @return string[]|null Empty if there should be no block, null if a pattern fails.
 		 */
 		private function nfd_epc_lines() {
 			$rw  = $this->htaccess_contents_rewrites( '' );     // file-cache rewrites + skip404 (if enabled)
 			$exp = $this->htaccess_contents_expirations( '' );  // browser expirations (if enabled)
 			$txt = trim( $rw . "\n" . $exp );
-			$txt = preg_replace( "/\n{3,}/", "\n\n", $txt );
-			if ( ! $txt ) {
+			if ( '' === $txt ) {
 				return array();
 			}
 
 			// Per-directory .htaccess patterns never start with a slash. Do this here, not
 			// when writing, so the block on disk compares equal to the block we expect.
-			return array_map(
-				function ( $line ) {
-					return rtrim( preg_replace( '/^(\s*RewriteRule\s+\^)\//', '$1', $line ) );
-				},
-				explode( "\n", $txt )
-			);
+			$txt = preg_replace( array( "/\n{3,}/", '/^(\h*RewriteRule\h+\^)\//m' ), array( "\n\n", '$1' ), $txt );
+			return null === $txt ? null : array_map( 'rtrim', explode( "\n", $txt ) );
 		}
 
 		/**
 		 * Contents without any EPC block.
 		 *
 		 * A block never spans another "# BEGIN" or "# END": after a BEGIN whose END is missing,
-		 * the match would otherwise run on and take the WordPress block with it.
+		 * the match would otherwise run on and take the WordPress block with it. The possessive
+		 * "[^#]*+" keeps the pattern within PCRE's stack limit, however long the text is.
 		 *
 		 * @param string $contents Contents of .htaccess.
 		 * @return string|null Null if the pattern fails.
 		 */
 		private function nfd_without_epc_blocks( $contents ) {
 			$marker = preg_quote( NFD_EPC_MARKER, '/' );
-			return preg_replace( '/^\h*# BEGIN ' . $marker . '\R(?:(?!# (?:BEGIN|END) ).)*?\R# END ' . $marker . '\R?/ms', '', $contents );
+			return preg_replace( '/^\h*# BEGIN ' . $marker . '\R[^#]*+(?:#(?! (?:BEGIN|END) )[^#]*+)*+(?<=[\r\n])# END ' . $marker . '\R?/m', '', $contents );
 		}
 
 		/**
@@ -1869,6 +1865,7 @@ HTACCESS;
 
 			if ( ! file_exists( $path ) ) { @touch( $path ); }
 			$lines = $this->nfd_epc_lines();
+			if ( null === $lines ) { return false; }
 
 			// If nothing to write, ensure our block is removed
 			if ( empty( $lines ) ) { return $this->nfd_remove_block(); }
@@ -1923,21 +1920,44 @@ HTACCESS;
 
 			$had_native_wp_rule = (bool) preg_match( '/RewriteRule\s+\^index\.php\$\s+-\s+\[L\]/i', $wp_body );
 
-			// Normalize some formatting glitches we’ve seen in the wild.
-			$wp_body = preg_replace( '/(will be overwritten\.)\s*(?=<)/i', "$1\n", $wp_body ); // newline after comment
-			$wp_body = preg_replace( '/<\/IfModule>\s*(?=<IfModule\b)/i', "</IfModule>\n", $wp_body ); // split glued tags
-			$wp_body = preg_replace( '/Options\s+-Indexes(?=<IfModule\b)/i', "Options -Indexes\n", $wp_body );
-
-			// Remove simple junk that never belongs in the WP block. These patterns also take the
-			// line breaks around a match, so leave one: "# comment<IfModule ...>" on one line
-			// comments out the opening tag, and Apache answers every request with a 500.
-			$wp_body = preg_replace( '/^\h*Options\s+-Indexes\s*$/im', '', $wp_body ); // stray Options -Indexes
+			// Each step returns null when a pattern fails. Stop there: as input for the next step, null
+			// counts as an empty string, and an empty WordPress block would be saved.
+			//
+			// The patterns for whole sections also take the line breaks around a match, so leave one:
+			// "# comment<IfModule ...>" on one line comments out the opening tag, and Apache answers
+			// every request with a 500.
 			$wp_body = preg_replace(
-				'/\s*<IfModule\s+mod_headers\.c>(?:(?!<\/?IfModule\b)[\s\S])*?(?:^|\R)\h*Header\s+set\s+(?:X-Endurance-Cache-Level|X-nginx-cache)\b[\s\S]*?<\/IfModule>\s*/im',
-				"\n",
+				array(
+					// Normalize some formatting glitches we’ve seen in the wild.
+					'/(will be overwritten\.)\s*(?=<)/i',                               // newline after comment
+					'/<\/IfModule>\s*(?=<IfModule\b)/i',                               // split glued tags
+					'/Options\s+-Indexes(?=<IfModule\b)/i',
+					// Remove simple junk that never belongs in the WP block.
+					'/^\h*Options\s+-Indexes\s*$/im',                                  // stray Options -Indexes
+					'/\s*<IfModule\s+mod_expires\.c>[\s\S]*?<\/IfModule>\s*/i',         // browser cache belongs outside
+				),
+				array( "$1\n", "</IfModule>\n", "Options -Indexes\n", '', "\n" ),
 				$wp_body
-			); // old EPC headers
-			$wp_body = preg_replace( '/\s*<IfModule\s+mod_expires\.c>[\s\S]*?<\/IfModule>\s*/i', "\n", $wp_body ); // browser cache belongs outside
+			);
+			if ( null === $wp_body ) {
+				return null;
+			}
+
+			// Remove old EPC headers, and their section if nothing else is in it.
+			$wp_body = preg_replace_callback(
+				'/\s*<IfModule\s+mod_headers\.c>([\s\S]*?)<\/IfModule>\s*/i',
+				function ( $mm ) {
+					$inner = preg_replace( '/^\h*Header\s+set\s+(?:X-Endurance-Cache-Level|X-nginx-cache)\b.*\R?/im', '', $mm[1] );
+					if ( null === $inner || $inner === $mm[1] ) {
+						return $mm[0];
+					}
+					return '' === trim( $inner ) ? "\n" : str_replace( $mm[1], $inner, $mm[0] );
+				},
+				$wp_body
+			);
+			if ( null === $wp_body ) {
+				return null;
+			}
 
 			// Detect brand markers; when present, we never strip rewrite lines in-place.
 			$has_brand_markers = (
@@ -1963,30 +1983,20 @@ HTACCESS;
 							return "\n";
 						}
 
-						// 3) Remove EPC skip-404 blocks ONLY if they include the sentinel "RewriteRule .* - [L]".
-						if ( preg_match( '/^\h*RewriteRule\s+\.\*\s+-\s+\[L\]\s*$/im', $inner ) ) {
-							// Strip that sentinel rule and its paired conditions, but leave anything else alone.
-							$inner = preg_replace( '/^\h*RewriteRule\s+\.\*\s+-\s+\[L\]\s*$/im', '', $inner );
-							$inner = preg_replace( '/^\h*RewriteCond\s+\%\{REQUEST_FILENAME\}\s+!-f\s*$/im', '', $inner );
-							$inner = preg_replace( '/^\h*RewriteCond\s+\%\{REQUEST_FILENAME\}\s+!-d\s*$/im', '', $inner );
-							$inner = preg_replace(
-								'/^\h*RewriteCond\s+\%\{REQUEST_URI\}\s+!\(robots\\\.txt\|[a-z0-9_\-]*sitemap[a-z0-9_\.\-]*\\\.(xml|xsl|html)\\\(\\\.gz\\\)\?\)\s*$/im',
-								'',
-								$inner
-							);
-							$inner = preg_replace(
-								'/^\h*RewriteCond\s+\%\{REQUEST_URI\}\s+\\\.\((?:css|htc|less|js|js2|js3|js4|html|htm|rtf|rtx|txt|xsd|xsl|xml|asf|asx|wax|wmv|wmx|avi|avif|avifs|bmp|class|divx|doc|docx|eot|exe|gif|gz|gzip|ico|jpg|jpeg|jpe|webp|json|mdb|mid|midi|mov|qt|mp3|m4a|mp4|m4v|mpeg|mpg|mpe|webm|mpp|otf|_otf|odb|odc|odf|odg|odp|ods|odt|ogg|ogv|pdf|png|pot|pps|ppt|pptx|ra|ram|svg|svgz|swf|tar|tif|tiff|ttf|ttc|_ttf|wav|wma|wri|woff|woff2|xla|xls|xlsx|xlt|xlw)\)\\\)\$\s+\[NC\]\s*$/im',
-								'',
-								$inner
-							);
-
+						// 3) Remove the EPC skip-404 rule with its own conditions, but leave anything else alone.
+						$rest = preg_replace(
+							'/^\h*RewriteCond\s+%\{REQUEST_FILENAME\}\s+!-f\s+RewriteCond\s+%\{REQUEST_FILENAME\}\s+!-d\s+RewriteCond\s+%\{REQUEST_URI\}\s+!\(robots\\\\\.txt\|.*\s+RewriteCond\s+%\{REQUEST_URI\}\s+\\\\\.\(css\|htc\|.*\s+RewriteRule\s+\.\*\s+-\s+\[L\]\h*(?:\R|$)/im',
+							'',
+							$inner
+						);
+						if ( null !== $rest && $rest !== $inner ) {
 							// If the block is now empty (no RewriteCond/RewriteRule), drop it entirely.
-							if ( ! preg_match( '/Rewrite(Cond|Rule)\b/i', $inner ) ) {
+							if ( ! preg_match( '/Rewrite(Cond|Rule)\b/i', $rest ) ) {
 								return "\n";
 							}
 
 							// Otherwise keep the reduced block wrapped.
-							return "\n<IfModule mod_rewrite.c>\n" . trim( $inner ) . "\n</IfModule>\n";
+							return "\n<IfModule mod_rewrite.c>\n" . trim( $rest ) . "\n</IfModule>\n";
 						}
 
 						// Anything else: leave untouched.
@@ -1994,10 +2004,16 @@ HTACCESS;
 					},
 					$wp_body
 				);
+				if ( null === $wp_body ) {
+					return null;
+				}
 			}
 
 			// Compact excessive blank lines.
 			$wp_body = preg_replace( '/\R{3,}/', "\n\n", $wp_body );
+			if ( null === $wp_body ) {
+				return null;
+			}
 
 			// SAFETY: if we had the native WP rule before, we must still have it after. If not, abort.
 			$still_has_native_wp_rule = (bool) preg_match( '/RewriteRule\s+\^index\.php\$\s+-\s+\[L\]/i', $wp_body );
@@ -2102,6 +2118,7 @@ HTACCESS;
 
 			// Build expected lines and compare with current block; rewrite if missing or drifted
 			$expected = $this->nfd_epc_lines();
+			if ( null === $expected ) { return; }
 
 			// If nothing to write (edge cases), remove block
 			if ( empty( $expected ) ) { $this->nfd_remove_block();
@@ -2118,8 +2135,12 @@ HTACCESS;
 				$current_lines = array_map( 'rtrim', explode( "\n", $body ) );
 			}
 
-			// If the block is missing, different or there more than once, rewrite the canonical block
-			if ( 1 !== substr_count( $contents, '# BEGIN ' . NFD_EPC_MARKER ) || $expected !== $current_lines ) {
+			// Below the WordPress block, its catch-all rule would answer before our rules are reached.
+			$wp_position = strpos( $contents, '# BEGIN WordPress' );
+			$misplaced   = false !== $wp_position && strpos( $contents, '# BEGIN ' . NFD_EPC_MARKER ) > $wp_position;
+
+			// If the block is missing, different, misplaced or there more than once, rewrite the canonical block
+			if ( $misplaced || 1 !== substr_count( $contents, '# BEGIN ' . NFD_EPC_MARKER ) || $expected !== $current_lines ) {
 				$this->nfd_write_block();
 			}
 		}

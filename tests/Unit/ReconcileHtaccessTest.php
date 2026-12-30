@@ -213,6 +213,109 @@ class ReconcileHtaccessTest extends WP_UnitTestCase {
 	}
 
 	/**
+	 * Sections and blocks of any length are handled: old EPC rules go, everything else stays.
+	 */
+	public function test_handles_very_long_rules() {
+		$long = "<IfModule mod_headers.c>\n" . str_repeat( "Header set X-Custom \"12345\"\n", 20000 ) . "</IfModule>\n";
+		$epc  = "<IfModule mod_headers.c>\n\tHeader set X-Endurance-Cache-Level \"2\"\n</IfModule>\n";
+		file_put_contents( $this->path, str_replace( "# BEGIN WordPress\n", "# BEGIN WordPress\n" . $epc . $long, self::WP_BLOCK ) );
+		$this->reconcile_writes();
+		$this->assertStringEndsWith( "# END NFD EPC\n" . str_replace( "# BEGIN WordPress\n", "# BEGIN WordPress\n" . $long, self::WP_BLOCK ), file_get_contents( $this->path ) );
+
+		// An outdated EPC block that someone else's rules made very long.
+		file_put_contents( $this->path, "# BEGIN NFD EPC\n" . str_repeat( "Deny from 192.0.2.1 # x\n", 20000 ) . "# END NFD EPC\n" . self::WP_BLOCK );
+		$this->reconcile_writes();
+		$this->assertSame( $this->epc_block() . self::WP_BLOCK, file_get_contents( $this->path ) );
+		$this->assertStringNotContainsString( 'Deny from', file_get_contents( $this->path ) );
+	}
+
+	/**
+	 * When PCRE gives up on a pattern, .htaccess is left as it is.
+	 *
+	 * @param int $limit Value for pcre.backtrack_limit; which pattern fails first depends on it.
+	 *
+	 * @dataProvider backtrack_limits
+	 */
+	public function test_does_not_write_when_a_pattern_fails( $limit ) {
+		$headers  = "<IfModule mod_headers.c>\n" . str_repeat( "Header set X-Custom 1\n", 500 ) . "</IfModule>\n";
+		$contents = str_replace( "# BEGIN WordPress\n", "# BEGIN WordPress\n" . $headers, self::WP_BLOCK );
+		file_put_contents( $this->path, $contents );
+
+		$old = array( ini_get( 'pcre.jit' ), ini_get( 'pcre.backtrack_limit' ) );
+		ini_set( 'pcre.jit', '0' );
+		ini_set( 'pcre.backtrack_limit', (string) $limit );
+		try {
+			$this->reconcile_writes();
+		} finally {
+			ini_set( 'pcre.jit', $old[0] );
+			ini_set( 'pcre.backtrack_limit', $old[1] );
+		}
+
+		$this->assertStringEndsWith( $contents, file_get_contents( $this->path ) );
+	}
+
+	/**
+	 * Data provider for test_does_not_write_when_a_pattern_fails().
+	 *
+	 * @return array
+	 */
+	public function backtrack_limits() {
+		return array( array( 10 ), array( 50 ), array( 200 ), array( 1000 ), array( 5000 ), array( 12000 ), array( 30000 ) );
+	}
+
+	/**
+	 * When the file cannot be shortened after a write, the old contents are put back.
+	 */
+	public function test_restores_contents_when_truncate_fails() {
+		$this->reconcile_writes();
+		$contents = $this->epc_block() . file_get_contents( $this->path );
+		file_put_contents( $this->path, $contents );
+
+		require_once __DIR__ . '/NoTruncateStream.php';
+		stream_wrapper_unregister( 'file' );
+		stream_wrapper_register( 'file', 'NoTruncateStream' );
+		try {
+			$this->instance->nfd_reconcile_epc_htaccess();
+		} finally {
+			stream_wrapper_restore( 'file' );
+		}
+		$this->assertGreaterThan( 0, NoTruncateStream::$refused );
+		$this->assertSame( $contents, file_get_contents( $this->path ) );
+	}
+
+	/**
+	 * A correct EPC block below or inside the WordPress block moves above it, with one write.
+	 */
+	public function test_moves_block_above_wordpress_block() {
+		$this->reconcile_writes();
+		$epc_block = $this->epc_block();
+		$inside    = str_replace( "# END WordPress\n", $epc_block . "# END WordPress\n", self::WP_BLOCK );
+
+		foreach ( array( self::WP_BLOCK . $epc_block, $inside ) as $contents ) {
+			file_put_contents( $this->path, $contents );
+			$this->assertTrue( $this->reconcile_writes() );
+			$this->assertSame( $epc_block . self::WP_BLOCK, file_get_contents( $this->path ) );
+			$this->assertFalse( $this->reconcile_writes(), 'One write should be enough.' );
+		}
+	}
+
+	/**
+	 * In a section shared with other rules, only the old EPC rules are taken out.
+	 */
+	public function test_keeps_other_rules_in_shared_sections() {
+		$cors    = "<IfModule mod_headers.c>\nHeader set Access-Control-Allow-Origin \"*\"\n</IfModule>\n";
+		$custom  = "<IfModule mod_rewrite.c>\nRewriteEngine On\nRewriteCond %{REQUEST_FILENAME} !-f\nRewriteRule ^promo$ /sale [R=302,L]\n</IfModule>\n";
+		$skip404 = "\tRewriteCond %{REQUEST_FILENAME} !-f\n\tRewriteCond %{REQUEST_FILENAME} !-d\n\tRewriteCond %{REQUEST_URI} !(robots\\.txt|[a-z0-9_\\-]*sitemap[a-z0-9_\\.\\-]*\\.(xml|xsl|html)(\\.gz)?)\n\tRewriteCond %{REQUEST_URI} \\.(css|htc|less|js|zip)$ [NC]\n\tRewriteRule .* - [L]\n";
+		$old     = "<IfModule mod_rewrite.c>\n\tRewriteEngine On\n" . $skip404 . "</IfModule>\n"
+			. str_replace( 'Header set Access', "Header set X-Endurance-Cache-Level \"2\"\nHeader set X-nginx-cache \"WordPress\"\nHeader set Access", $cors )
+			. str_replace( "RewriteEngine On\n", "RewriteEngine On\n" . $skip404, $custom );
+
+		file_put_contents( $this->path, str_replace( "# BEGIN WordPress\n", "# BEGIN WordPress\n" . $old, self::WP_BLOCK ) );
+		$this->reconcile_writes();
+		$this->assertStringEndsWith( str_replace( "# BEGIN WordPress\n", "# BEGIN WordPress\n" . $cors . $custom, self::WP_BLOCK ), file_get_contents( $this->path ) );
+	}
+
+	/**
 	 * A BEGIN marker without an END does not cause a write on every request.
 	 */
 	public function test_stops_writing_with_an_unclosed_block() {
