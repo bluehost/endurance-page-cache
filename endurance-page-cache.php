@@ -1834,15 +1834,15 @@ HTACCESS;
 		/**
 		 * Contents without any EPC block.
 		 *
-		 * A block never spans another "# BEGIN": after a BEGIN whose END is missing, the
-		 * match would otherwise run on and take the WordPress block with it.
+		 * A block never spans another "# BEGIN" or "# END": after a BEGIN whose END is missing,
+		 * the match would otherwise run on and take the WordPress block with it.
 		 *
 		 * @param string $contents Contents of .htaccess.
 		 * @return string|null Null if the pattern fails.
 		 */
 		private function nfd_without_epc_blocks( $contents ) {
 			$marker = preg_quote( NFD_EPC_MARKER, '/' );
-			return preg_replace( '/^\h*# BEGIN ' . $marker . '\R(?:(?!# BEGIN ).)*?\R# END ' . $marker . '\R?/ms', '', $contents );
+			return preg_replace( '/^\h*# BEGIN ' . $marker . '\R(?:(?!# (?:BEGIN|END) ).)*?\R# END ' . $marker . '\R?/ms', '', $contents );
 		}
 
 		/**
@@ -1933,7 +1933,7 @@ HTACCESS;
 			// comments out the opening tag, and Apache answers every request with a 500.
 			$wp_body = preg_replace( '/^\h*Options\s+-Indexes\s*$/im', '', $wp_body ); // stray Options -Indexes
 			$wp_body = preg_replace(
-				'/\s*<IfModule\s+mod_headers\.c>[\s\S]*?(?:^|\R)\h*Header\s+set\s+(?:X-Endurance-Cache-Level|X-nginx-cache)\b[\s\S]*?<\/IfModule>\s*/im',
+				'/\s*<IfModule\s+mod_headers\.c>(?:(?!<\/?IfModule\b)[\s\S])*?(?:^|\R)\h*Header\s+set\s+(?:X-Endurance-Cache-Level|X-nginx-cache)\b[\s\S]*?<\/IfModule>\s*/im',
 				"\n",
 				$wp_body
 			); // old EPC headers
@@ -2005,9 +2005,9 @@ HTACCESS;
 				return null;
 			}
 
-			// SAFETY: the patterns stop at the first closing tag, so a nested <IfModule> can leave a stray one. If so, abort.
+			// SAFETY: the patterns stop at the first closing tag, so a nested section can leave a stray one. If so, abort.
 			$open_tags = function ( $text ) {
-				return substr_count( $text, '<IfModule' ) - substr_count( $text, '</IfModule>' );
+				return preg_match_all( '/<[a-z]/i', $text ) - preg_match_all( '/<\/[a-z]/i', $text );
 			};
 			if ( $open_tags( $wp_body ) !== $open_tags( $orig_body ) ) {
 				return null;

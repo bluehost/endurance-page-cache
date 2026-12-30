@@ -180,10 +180,32 @@ class ReconcileHtaccessTest extends WP_UnitTestCase {
 	}
 
 	/**
+	 * Header rules of another plugin that stand before the old EPC headers stay complete.
+	 */
+	public function test_keeps_header_rules_of_other_plugins() {
+		$other = "<FilesMatch \"\\.(ttf|woff2)$\">\n<IfModule mod_headers.c>\nHeader set Access-Control-Allow-Origin \"*\"\n</IfModule>\n</FilesMatch>\n";
+		$epc   = "<IfModule mod_headers.c>\n\tHeader set X-Endurance-Cache-Level \"2\"\n</IfModule>\n";
+		file_put_contents( $this->path, str_replace( "# BEGIN WordPress\n", "# BEGIN WordPress\n" . $other . $epc, self::WP_BLOCK ) );
+		$this->reconcile_writes();
+		$this->assertStringEndsWith( str_replace( "# BEGIN WordPress\n", "# BEGIN WordPress\n" . $other, self::WP_BLOCK ), file_get_contents( $this->path ) );
+	}
+
+	/**
+	 * An opening tag that an earlier version joined to the English comment gets its own line back.
+	 */
+	public function test_splits_tag_joined_to_comment() {
+		$comment = "# BEGIN WordPress\n# Any changes to the directives between these markers will be overwritten.";
+		$rules   = str_replace( "# BEGIN WordPress\n", '', self::WP_BLOCK );
+		file_put_contents( $this->path, $comment . $rules );
+		$this->reconcile_writes();
+		$this->assertStringEndsWith( $comment . "\n" . $rules, file_get_contents( $this->path ) );
+	}
+
+	/**
 	 * When taking rules out would leave a closing tag without its opening tag, the WordPress block stays as it is.
 	 */
 	public function test_leaves_nested_rules_in_wordpress_block() {
-		$nested   = "<IfModule mod_expires.c>\n<IfModule mod_headers.c>\nHeader set X-Custom 1\n</IfModule>\nExpiresActive On\n</IfModule>\n";
+		$nested   = "<IfModule mod_expires.c>\n<ifmodule mod_headers.c>\nHeader set X-Custom 1\n</ifmodule>\nExpiresActive On\n</IfModule>\n";
 		$wp_block = str_replace( "# BEGIN WordPress\n", "# BEGIN WordPress\n" . $nested, self::WP_BLOCK );
 		file_put_contents( $this->path, $wp_block );
 		$this->reconcile_writes();
