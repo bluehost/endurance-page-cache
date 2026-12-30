@@ -2005,6 +2005,14 @@ HTACCESS;
 				return null;
 			}
 
+			// SAFETY: the patterns stop at the first closing tag, so a nested <IfModule> can leave a stray one. If so, abort.
+			$open_tags = function ( $text ) {
+				return substr_count( $text, '<IfModule' ) - substr_count( $text, '</IfModule>' );
+			};
+			if ( $open_tags( $wp_body ) !== $open_tags( $orig_body ) ) {
+				return null;
+			}
+
 			if ( $wp_body === $orig_body ) {
 				return null;
 			}

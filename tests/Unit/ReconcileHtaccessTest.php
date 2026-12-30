@@ -180,6 +180,26 @@ class ReconcileHtaccessTest extends WP_UnitTestCase {
 	}
 
 	/**
+	 * When taking rules out would leave a closing tag without its opening tag, the WordPress block stays as it is.
+	 */
+	public function test_leaves_nested_rules_in_wordpress_block() {
+		$nested   = "<IfModule mod_expires.c>\n<IfModule mod_headers.c>\nHeader set X-Custom 1\n</IfModule>\nExpiresActive On\n</IfModule>\n";
+		$wp_block = str_replace( "# BEGIN WordPress\n", "# BEGIN WordPress\n" . $nested, self::WP_BLOCK );
+		file_put_contents( $this->path, $wp_block );
+		$this->reconcile_writes();
+		$this->assertStringEndsWith( "# END NFD EPC\n" . $wp_block, file_get_contents( $this->path ) );
+	}
+
+	/**
+	 * A BEGIN marker without an END does not cause a write on every request.
+	 */
+	public function test_stops_writing_with_an_unclosed_block() {
+		file_put_contents( $this->path, "# BEGIN NFD EPC\n" . self::WP_BLOCK );
+		$this->reconcile_writes();
+		$this->assertFalse( $this->reconcile_writes() );
+	}
+
+	/**
 	 * Data provider for test_scrubs_old_rules_from_wordpress_block().
 	 *
 	 * @return array
