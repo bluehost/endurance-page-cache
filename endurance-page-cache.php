@@ -1735,7 +1735,8 @@ HTACCESS;
 		 * two exclude each other. Replacing the file by rename() would leave a waiting core
 		 * writer holding the old file, and its update would be lost.
 		 *
-		 * If the file is busy, nothing is written; the next reconcile tries again.
+		 * If the file is busy, nothing is written; the next reconcile tries again. Where the
+		 * filesystem has no locking at all, write anyway, as core does.
 		 *
 		 * @param callable $edit Gets the current contents, returns the new contents.
 		 * @return bool True if .htaccess was modified.
@@ -1751,7 +1752,7 @@ HTACCESS;
 				return false;
 			}
 
-			if ( ! flock( $fp, LOCK_EX | LOCK_NB ) ) {
+			if ( ! flock( $fp, LOCK_EX | LOCK_NB, $busy ) && $busy ) {
 				fclose( $fp );
 				return false;
 			}
@@ -1831,16 +1832,28 @@ HTACCESS;
 		}
 
 		/**
+		 * Contents without any EPC block.
+		 *
+		 * A block never spans another "# BEGIN": after a BEGIN whose END is missing, the
+		 * match would otherwise run on and take the WordPress block with it.
+		 *
+		 * @param string $contents Contents of .htaccess.
+		 * @return string|null Null if the pattern fails.
+		 */
+		private function nfd_without_epc_blocks( $contents ) {
+			$marker = preg_quote( NFD_EPC_MARKER, '/' );
+			return preg_replace( '/^\h*# BEGIN ' . $marker . '\R(?:(?!# BEGIN ).)*?\R# END ' . $marker . '\R?/ms', '', $contents );
+		}
+
+		/**
 		 * Ensure .htaccess has correct EPC block, or remove it if not needed.
 		 *
 		 * @return boolean True if .htaccess was modified, false if no change made
 		 */
 		private function nfd_remove_block() {
-			$pattern = '/^\h*# BEGIN ' . preg_quote( NFD_EPC_MARKER, '/' ) . '\R.*?\R# END ' . preg_quote( NFD_EPC_MARKER, '/' ) . '\R?/ms';
-
 			return $this->nfd_edit_htaccess(
-				function ( $contents ) use ( $pattern ) {
-					$new = preg_replace( $pattern, '', $contents ); // remove ALL occurrences
+				function ( $contents ) {
+					$new = $this->nfd_without_epc_blocks( $contents );
 					return ( null === $new || $new === $contents ) ? $contents : ltrim( $new, "\r\n" );
 				}
 			);
@@ -1864,9 +1877,7 @@ HTACCESS;
 
 			return $this->nfd_edit_htaccess(
 				function ( $contents ) use ( $block ) {
-					// Purge ALL existing NFD blocks
-					$pattern  = '/^\h*# BEGIN ' . preg_quote( NFD_EPC_MARKER, '/' ) . '\R.*?\R# END ' . preg_quote( NFD_EPC_MARKER, '/' ) . '\R?/ms';
-					$contents = preg_replace( $pattern, '', $contents );
+					$contents = $this->nfd_without_epc_blocks( $contents );
 					if ( null === $contents ) {
 						return null;
 					}
@@ -1917,14 +1928,16 @@ HTACCESS;
 			$wp_body = preg_replace( '/<\/IfModule>\s*(?=<IfModule\b)/i', "</IfModule>\n", $wp_body ); // split glued tags
 			$wp_body = preg_replace( '/Options\s+-Indexes(?=<IfModule\b)/i', "Options -Indexes\n", $wp_body );
 
-			// Remove simple junk that never belongs in the WP block.
+			// Remove simple junk that never belongs in the WP block. These patterns also take the
+			// line breaks around a match, so leave one: "# comment<IfModule ...>" on one line
+			// comments out the opening tag, and Apache answers every request with a 500.
 			$wp_body = preg_replace( '/^\h*Options\s+-Indexes\s*$/im', '', $wp_body ); // stray Options -Indexes
 			$wp_body = preg_replace(
 				'/\s*<IfModule\s+mod_headers\.c>[\s\S]*?(?:^|\R)\h*Header\s+set\s+(?:X-Endurance-Cache-Level|X-nginx-cache)\b[\s\S]*?<\/IfModule>\s*/im',
-				'',
+				"\n",
 				$wp_body
 			); // old EPC headers
-			$wp_body = preg_replace( '/\s*<IfModule\s+mod_expires\.c>[\s\S]*?<\/IfModule>\s*/i', '', $wp_body ); // browser cache belongs outside
+			$wp_body = preg_replace( '/\s*<IfModule\s+mod_expires\.c>[\s\S]*?<\/IfModule>\s*/i', "\n", $wp_body ); // browser cache belongs outside
 
 			// Detect brand markers; when present, we never strip rewrite lines in-place.
 			$has_brand_markers = (
@@ -1947,7 +1960,7 @@ HTACCESS;
 
 						// 2) Remove EPC file-cache rewrite blocks outright.
 						if ( preg_match( '/endurance-page-cache|_index\.html/i', $inner ) ) {
-							return '';
+							return "\n";
 						}
 
 						// 3) Remove EPC skip-404 blocks ONLY if they include the sentinel "RewriteRule .* - [L]".
@@ -1969,11 +1982,11 @@ HTACCESS;
 
 							// If the block is now empty (no RewriteCond/RewriteRule), drop it entirely.
 							if ( ! preg_match( '/Rewrite(Cond|Rule)\b/i', $inner ) ) {
-								return '';
+								return "\n";
 							}
 
 							// Otherwise keep the reduced block wrapped.
-							return "<IfModule mod_rewrite.c>\n" . trim( $inner ) . "\n</IfModule>\n";
+							return "\n<IfModule mod_rewrite.c>\n" . trim( $inner ) . "\n</IfModule>\n";
 						}
 
 						// Anything else: leave untouched.
@@ -1996,12 +2009,8 @@ HTACCESS;
 				return null;
 			}
 
-			// Write the updated WP block back.
-			return preg_replace(
-				'/# BEGIN WordPress\b[\s\S]*?# END WordPress\b/',
-				$wp_begin . $wp_body . $wp_end,
-				$contents
-			);
+			// Put the block back as plain text: in a preg_replace() replacement, "$1" in a rule is lost.
+			return substr_replace( $contents, $wp_begin . $wp_body . $wp_end, strpos( $contents, $full ), strlen( $full ) );
 		}
 
 		/**
@@ -2075,7 +2084,7 @@ HTACCESS;
 			}
 
 			// Legacy fallback for sites without wp-module-htaccess installed:
-			// the original direct-write reconcile, unchanged.
+			// write .htaccess ourselves, under a lock.
 			$this->nfd_scrub_inside_wp_block();
 
 			if ( ! $should_have_rules ) {
@@ -2101,8 +2110,8 @@ HTACCESS;
 				$current_lines = array_map( 'rtrim', explode( "\n", $body ) );
 			}
 
-			// If block missing or different, rewrite the canonical block
-			if ( array_map( 'rtrim', $expected ) !== $current_lines ) {
+			// If the block is missing, different or there more than once, rewrite the canonical block
+			if ( 1 !== substr_count( $contents, '# BEGIN ' . NFD_EPC_MARKER ) || $expected !== $current_lines ) {
 				$this->nfd_write_block();
 			}
 		}

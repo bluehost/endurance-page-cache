@@ -120,17 +120,85 @@ class ReconcileHtaccessTest extends WP_UnitTestCase {
 	}
 
 	/**
-	 * Old EPC rules inside the WordPress block are taken out; the WordPress rules stay.
+	 * Rules above and below the WordPress block are kept, also next to an EPC block that lost its END marker.
 	 */
-	public function test_scrubs_old_rules_from_wordpress_block() {
-		$old_rules = "# BEGIN WordPress\n<IfModule mod_rewrite.c>\nRewriteEngine On\nRewriteRule ^(.*)$ /wp-content/endurance-page-cache/$1/_index.html [L]\n</IfModule>\n";
-		file_put_contents( $this->path, str_replace( "# BEGIN WordPress\n", $old_rules, self::WP_BLOCK ) );
+	public function test_keeps_other_rules() {
+		$above = "Redirect 301 /old /new\n";
+		$below = "\nRedirect 301 /older /newer\n";
 
+		file_put_contents( $this->path, $above . self::WP_BLOCK . $below );
+		$this->reconcile_writes();
+		$epc_block = $this->epc_block();
+		$this->assertSame( $above . "\n" . $epc_block . self::WP_BLOCK . $below, file_get_contents( $this->path ) );
+
+		file_put_contents( $this->path, "# BEGIN NFD EPC\n" . self::WP_BLOCK . $epc_block . $below );
+		$this->reconcile_writes();
+		$this->assertStringContainsString( self::WP_BLOCK, file_get_contents( $this->path ) );
+		$this->assertStringContainsString( $below, file_get_contents( $this->path ) );
+	}
+
+	/**
+	 * Without a WordPress block, the EPC block goes last.
+	 */
+	public function test_appends_when_there_is_no_wordpress_block() {
+		file_put_contents( $this->path, "Redirect 301 /old /new\n" );
+		$this->reconcile_writes();
+		$this->assertSame( "Redirect 301 /old /new\n\n" . $this->epc_block(), file_get_contents( $this->path ) );
+	}
+
+	/**
+	 * A second, outdated EPC block is removed, also when the first one is correct.
+	 */
+	public function test_removes_duplicate_blocks() {
+		$this->reconcile_writes();
+		$correct = file_get_contents( $this->path );
+
+		file_put_contents( $this->path, $correct . "# BEGIN NFD EPC\nExpiresDefault \"access plus 9 years\"\n# END NFD EPC\n" );
+		$this->assertTrue( $this->reconcile_writes() );
+		$this->assertSame( $correct, file_get_contents( $this->path ) );
+	}
+
+	/**
+	 * Rules that EPC 2.2.2 wrote inside the WordPress block are taken out. The other rules stay as
+	 * they are, and no line is joined to the one before it, which Apache answers with a 500.
+	 *
+	 * @param string $comment Comment lines below the BEGIN marker; WordPress translates them.
+	 *
+	 * @dataProvider wordpress_comments
+	 */
+	public function test_scrubs_old_rules_from_wordpress_block( $comment ) {
+		$expires  = "<IfModule mod_expires.c>\n\tExpiresActive On\n</IfModule>\n";
+		$headers  = "<IfModule mod_headers.c>\n\tHeader set X-Endurance-Cache-Level \"2\"\n</IfModule>\n";
+		$rewrites = "<IfModule mod_rewrite.c>\nRewriteRule ^(.*)$ /wp-content/endurance-page-cache/$1/_index.html [L]\n</IfModule>\n";
+		$native   = "<IfModule mod_rewrite.c>\nRewriteRule ^index\\.php$ - [L]\nRewriteRule ^([_0-9a-zA-Z-]+/)?wp-admin$ $1wp-admin/ [R=301,L]\n</IfModule>\n";
+
+		file_put_contents( $this->path, "# BEGIN WordPress\n" . $comment . $expires . $headers . $rewrites . $native . $expires . "# END WordPress\n" );
 		$this->reconcile_writes();
 
 		$wp_block = strstr( file_get_contents( $this->path ), '# BEGIN WordPress' );
-		$this->assertStringNotContainsString( '_index.html', $wp_block );
-		$this->assertStringContainsString( 'RewriteRule ^index\.php$ - [L]', $wp_block );
-		$this->assertStringContainsString( '# END WordPress', $wp_block );
+		$this->assertSame( "# BEGIN WordPress\n" . $comment . $native . "# END WordPress\n", $wp_block );
+	}
+
+	/**
+	 * Data provider for test_scrubs_old_rules_from_wordpress_block().
+	 *
+	 * @return array
+	 */
+	public function wordpress_comments() {
+		return array(
+			'English'              => array( "# Any changes to the directives between these markers will be overwritten.\n" ),
+			'German'               => array( "# Alle Aenderungen zwischen diesen Markierungen werden ueberschrieben.\n" ),
+			'before WordPress 5.3' => array( '' ),
+		);
+	}
+
+	/**
+	 * The EPC block as it is in .htaccess now.
+	 *
+	 * @return string
+	 */
+	protected function epc_block() {
+		preg_match( '/^# BEGIN NFD EPC\n.*?\n# END NFD EPC\n/ms', file_get_contents( $this->path ), $matches );
+		return $matches[0];
 	}
 }
