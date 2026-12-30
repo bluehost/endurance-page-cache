@@ -1798,7 +1798,7 @@ HTACCESS;
 		 * wrappers; just the directives). Shared by the fragment path and
 		 * the legacy direct-write path.
 		 *
-		 * @return string
+		 * @return string|null Null if the pattern fails.
 		 */
 		private function nfd_epc_body() {
 			$rw   = $this->htaccess_contents_rewrites( '' );
@@ -1918,7 +1918,7 @@ HTACCESS;
 			list( $full, $wp_begin, $wp_body, $wp_end ) = $m;
 			$orig_body                                  = $wp_body;
 
-			$had_native_wp_rule = (bool) preg_match( '/RewriteRule\s+\^index\.php\$\s+-\s+\[L\]/i', $wp_body );
+			$had_native_wp_rule = (bool) preg_match( '/RewriteRule\s+\^index\\\\?\.php\$\s+-\s+\[L\]/i', $wp_body );
 
 			// Each step returns null when a pattern fails. Stop there: as input for the next step, null
 			// counts as an empty string, and an empty WordPress block would be saved.
@@ -1974,7 +1974,7 @@ HTACCESS;
 						$inner = $mm[1];
 
 						// 1) Never touch the native WP rewrite block.
-						if ( preg_match( '/RewriteRule\s+\^index\.php\$\s+-\s+\[L\]/i', $inner ) ) {
+						if ( preg_match( '/RewriteRule\s+\^index\\\\?\.php\$\s+-\s+\[L\]/i', $inner ) ) {
 							return $mm[0];
 						}
 
@@ -1985,7 +1985,7 @@ HTACCESS;
 
 						// 3) Remove the EPC skip-404 rule with its own conditions, but leave anything else alone.
 						$rest = preg_replace(
-							'/^\h*RewriteCond\s+%\{REQUEST_FILENAME\}\s+!-f\s+RewriteCond\s+%\{REQUEST_FILENAME\}\s+!-d\s+RewriteCond\s+%\{REQUEST_URI\}\s+!\(robots\\\\\.txt\|.*\s+RewriteCond\s+%\{REQUEST_URI\}\s+\\\\\.\(css\|htc\|.*\s+RewriteRule\s+\.\*\s+-\s+\[L\]\h*(?:\R|$)/im',
+							'/^\h*RewriteCond\s+%\{REQUEST_FILENAME\}\s+!-f\s+RewriteCond\s+%\{REQUEST_FILENAME\}\s+!-d\s+RewriteCond\s+%\{REQUEST_URI\}\s+!\(robots\\\\\.txt\|.*\R\s*RewriteCond\s+%\{REQUEST_URI\}\s+\\\\\.\(css\|htc\|.*\R\s*RewriteRule\s+\.\*\s+-\s+\[L\]\h*(?:\R|$)/im',
 							'',
 							$inner
 						);
@@ -2016,7 +2016,7 @@ HTACCESS;
 			}
 
 			// SAFETY: if we had the native WP rule before, we must still have it after. If not, abort.
-			$still_has_native_wp_rule = (bool) preg_match( '/RewriteRule\s+\^index\.php\$\s+-\s+\[L\]/i', $wp_body );
+			$still_has_native_wp_rule = (bool) preg_match( '/RewriteRule\s+\^index\\\\?\.php\$\s+-\s+\[L\]/i', $wp_body );
 			if ( $had_native_wp_rule && ! $still_has_native_wp_rule ) {
 				return null;
 			}
@@ -2099,6 +2099,7 @@ HTACCESS;
 			// when multiple PHP-FPM workers reconcile concurrently.
 			if ( nfd_epc_load_htaccess_fragment_class() ) {
 				$body = $should_have_rules ? $this->nfd_epc_body() : '';
+				if ( null === $body ) { return; }
 				if ( '' !== $body ) {
 					\NewfoldLabs\WP\Module\Htaccess\Api::register( new \NFD_EPC_Fragment( $body ) );
 				} else {

@@ -316,6 +316,16 @@ class ReconcileHtaccessTest extends WP_UnitTestCase {
 	}
 
 	/**
+	 * The section with WordPress's own rules is never removed, also when it mentions the page cache.
+	 */
+	public function test_never_removes_native_rules() {
+		$wp_block = str_replace( "RewriteBase /\n", "RewriteBase /\nRewriteRule ^wp-content/endurance-page-cache/ - [L]\n", self::WP_BLOCK );
+		file_put_contents( $this->path, $wp_block );
+		$this->reconcile_writes();
+		$this->assertStringEndsWith( "# END NFD EPC\n" . $wp_block, file_get_contents( $this->path ) );
+	}
+
+	/**
 	 * A BEGIN marker without an END does not cause a write on every request.
 	 */
 	public function test_stops_writing_with_an_unclosed_block() {
